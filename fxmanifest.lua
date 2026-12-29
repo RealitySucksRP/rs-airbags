@@ -5,7 +5,7 @@ lua54 'yes'
 name 'rs-airbags'
 author 'RealitySucksRP'
 description 'Standalone real-time pneumatic airbag suspension with optional upward Show bounce, wheel-well smoke PTFX, store/mechanic install, and persistent stance'
-version '1.0.12'
+version '1.0.20'
 
 dependency '/onesync'
 

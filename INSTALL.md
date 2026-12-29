@@ -1,11 +1,11 @@
-# RS Airbags 1.0.12 — Installation and server configuration
+# RS Airbags 1.0.20 — Installation and server configuration
 
 Pneumatic four-corner air-ride suspension. This is **not** a crash-safety airbag system. One inventory kit installs the complete suspension on one vehicle. This resource does not sell items or debit cash: your store resource handles purchases and stock. Installation consumes the kit once after the server authorizes a timed installation.
 
 ## 1. Resource setup
 
 - OneSync required. No new database tables, no external bridge, no RS LS Customs dependency. Start your framework, inventory, ownership provider (Qbox: qbx_vehicles; QB/ESX: oxmysql) and optional target resources first, then `ensure rs-airbags`.
-- Full source release. For a complete package, back up your existing folder and replace it with the supplied `rs-airbags` folder. For a changed-files-only update, overlay the supplied files onto the existing resource and retain LICENSE and images. Merge custom config values before restarting. Keep the resource name unchanged for KVP persistence.
+- Full source release. Back up your existing folder and replace it with the supplied `rs-airbags` folder. Merge custom config values before restarting. Keep the resource name unchanged for KVP persistence.
 - Copy `images/rs_airbag_kit.png` into your inventory's image directory (ox: `web/images`; QB: `html/images`; QS: consult your installed version).
 - Purchased-vehicle verification and kit installation are mandatory. No all-vehicles or LS Customs state-bag bypass exists.
 
@@ -74,11 +74,11 @@ Sit in the **driver seat** of a stopped, networked purchased automobile, then us
 
 - Hold UP: lift (negative height, limit -0.085).
 - Hold DOWN: lower (positive height, limit +0.065).
-- `/airbagstyle street` (default): smooth LS Customs-style visual stance without chassis impulses. UP/DOWN and J work normally; smoke and sound are retained.
+- `/airbagstyle street` (default): smooth LS Customs-style visual stance without chassis impulses. UP/DOWN and J work normally; light pneumatic mist and sound are retained.
 - `/airbagstyle show`: same smooth DOWN lowering as Street; hold or repeatedly tap UP to bounce, including at maximum lift. Upward force pauses while airborne, tilted, too fast, or without network control, and resumes when eligible while UP is held. No separate hop command. Style is session-local; `/airbagstyle` toggles it.
 - J: cycle presets. Explicit commands: `/rsairbags_cycle bagged`, `/rsairbags_cycle drive`, `/rsairbags_cycle lift`.
 - Change keyboard bindings in FiveM Settings > Key Bindings. No default controller binding added (D-pad can conflict with other resources).
-- `SetVehicleSuspensionHeight` is a visual stance native; collision geometry is not lowered by it. The existing separate chassis-force effects are optional. Smoke/sound, force tuning, and exact stance behavior must be checked on the actual game build.
+- `SetVehicleSuspensionHeight` is a visual stance native; collision geometry is not lowered by it. The existing separate chassis-force effects are optional. Mist/sound, force tuning, and exact stance behavior must be checked on the actual game build.
 
 ## 5. Purchased vehicle identity and persistence
 
@@ -95,13 +95,15 @@ Default automatic mode checks a server-side ownership record matching the entity
 exports['rs-airbags']:BindPurchasedVehicle(netId, stableVehicleId, ownerIdentifier)
 ```
 
-Qbox/QB IDs must match the database row ID; owner identifiers are citizen IDs for QB/Qbox, ESX identifiers for ESX, and license identifiers for frameworkless standalone. Rebind live vehicles after an rs-airbags restart in strict/standalone mode. This optional integration is not bundled into an external garage. Default framework mode needs no garage changes for stable standard identities. Custom databases, fake plates and unusual garage implementations need their own adapter. KVP survives ordinary restarts; deleting resource KVP/server data or changing resource name is not supported persistence. Existing RS LS Customs kits are not automatically imported. Test with LS Customs stopped; running two suspension controllers simultaneously may cause conflicts.
+Qbox/QB IDs must match the database row ID; owner identifiers are citizen IDs for QB/Qbox, ESX identifiers for ESX, and license identifiers for frameworkless standalone. Rebind live vehicles after an rs-airbags restart in strict/standalone mode. This optional integration is not bundled into an external garage. Default framework mode needs no garage changes for stable standard identities. Custom databases, fake plates and unusual garage implementations need their own adapter. KVP survives ordinary restarts; deleting resource KVP/server data or changing resource name is not supported persistence. Existing RS LS Customs kits are not automatically imported. Use only one suspension controller per vehicle. If another workshop resource also installs air suspension, use its compatibility guard or avoid installing both systems. Stop competing suspension resources when troubleshooting.
 
 Trusted optional server installers can use `InstallOnVehicle(netId)` and `RemoveFromVehicle(netId)` after validating shop transactions; they require an allowlisted calling resource and current verified ownership. `IsInstalled(netId)` reads the server record. The resource does not charge money through these exports.
 
-GTAHash reference: https://gtahash.com/tools/joaat (signed/unsigned model hashes), https://gtahash.com/guides/vehicle-properties (garage property formats), https://gtahash.com/tools/handling (handling review). No website/API runtime dependency. Suspension uses the Cfx height native rather than changing the vehicle's handling.meta or stock suspension mod slot.
+No website/API runtime dependency. Suspension uses the Cfx height native rather than changing the vehicle's handling.meta or stock suspension mod slot.
 
 ## 6. Live diagnostics
+
+**Automatic parking:** `Config.AutoPark.Enabled` defaults to true. After a stationary driver exit, the suspension lowers over 4500 ms, then restores the remembered driving height over 3500 ms on entry. `ModelHeights = { sultan = 0.055 }` illustrates an optional model override; this is not a measured fitment. The default uses `Config.Airbags.MaxHeight`, and no model is automatically measured for ground clearance. Disable automatic parking if another suspension resource owns the vehicle. Use `/airbagtrace` from the driver seat to record a 20-second F8 trace. The trace shows the publishing resource/version, native height, driving target, parked state and native write paths. Run `/airbagstatus` before and after. Do not clear KVP data or start multiple copies of this resource.
 
 Optional read-only diagnostic permission in `server.cfg` (choose your existing principal):
 
@@ -113,9 +115,9 @@ add_ace group.admin rs.airbags.test allow
 
 ## 7. Cinematic and audio
 
-The approved default camera is a front-facing interior close-up (84° FOV). No editor commands are needed for normal installation. The requested hotwire animation and local hand props are retained. The newer DLC props may be absent on older Legacy builds; unavailable props are skipped and the animation uses a bounded fallback. If the camera cannot render, installation cancels before kit consumption. Interior clipping varies by model.
+The default camera is a front-facing interior close-up (84° FOV). No editor commands are needed for normal installation. The hotwire animation and local hand props are retained. The newer DLC props may be absent on older Legacy builds; unavailable props are skipped and the animation uses a bounded fallback. If the camera cannot render, installation cancels before kit consumption. Interior clipping varies by model.
 
-The ten bundled OGG announcements play locally, using a matching install/activation pair selected randomly or by `Config.Voice.Voice` (1–5). `Config.Voice.Volume` controls loudness; `Enabled` disables voice playback; `PreviewCommand` controls `/airbagvoice install 1` and `/airbagvoice active 1` (indices 1–5). The activation clip requires server confirmation. No external API or NUI focus. Audio files are credited separately in `audio/voices/README.txt`. Verify redistribution rights before republishing.
+The ten bundled OGG announcements play locally, using a matching install/activation pair selected randomly or by `Config.Voice.Voice` (1–5). `Config.Voice.Volume` controls loudness; `Enabled` disables voice playback; `PreviewCommand` controls `/airbagvoice install 1` and `/airbagvoice active 1` (indices 1–5). The activation clip requires server confirmation. No external API or NUI focus. Audio provenance, replacement instructions and redistribution considerations are documented in `audio/voices/README.txt`.
 
 Optional model-specific editor: grant `add_ace group.admin rs.airbags.editor allow`, then use `/airbagedit` in a stopped driver's seat. No kit is used. Preview expires after two minutes. Commands (chat slash or F8 without slash):
 
@@ -150,3 +152,7 @@ Use `/removeairbags` as an authorized mechanic or grant `add_ace group.admin rs.
 ## 10. Pre-deployment checks
 
 On a private development server, check purchase/debit/one item, in-car installation, cancel/exit/death, duplicate attempts, unowned/other-owner vehicles, Street/Show and all presets, parked stance, two vehicles, garage retrieval, resource/server restart, observer synchronization, mechanic removal and reinstall, voice pairs, and camera/prop cleanup. Verify strict binding if enabled. Retain KVP backups. Do not use a public server to test malformed events. No live guarantee across every framework or garage implementation is implied.
+
+Manual motion troubleshooting: `/airbagtrace` now reports `keys`, `sent`, `ack`, `echoes`, `actor`, and `packet`. If moving the suspension produces `keys=0` and no `manual-frame` writes, check key bindings and other active suspension resources; this trace does not itself identify external native writers.
+
+**Air-release mist:** `Config.Particles.VisualIntervalMs` controls only the visual puff rate. `Scale` and `Alpha` control puff size and opacity; equal RGB values keep the intended tint neutral gray. `Effect` defaults to `ent_sht_steam`. Existing sounds use their original cadence.

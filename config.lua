@@ -63,6 +63,19 @@ Config.Airbags = {
     },
 }
 
+-- Parking is a visual target only; never replaces the saved driving stance.
+Config.AutoPark = {
+    Enabled = true,
+    ExitDelayMs = 1250,
+    StationaryMs = 500,
+    MaxParkSpeedMps = 0.5,
+    LowerDurationMs = 4500,
+    RaiseDurationMs = 3500,
+    -- Positive = lower. Default uses Airbags.MaxHeight. Optional model-specific
+    -- safe limits (vehicle model names or numeric hashes), e.g. sultan = 0.055.
+    ModelHeights = {},
+}
+
 -- Both styles share smooth air-ride height control. Show additionally applies
 -- upward impulses while UP is held, even at maximum lift; no downward force.
 Config.Physics = {
@@ -73,23 +86,24 @@ Config.Physics = {
     UpLiftForce = 0.55,          -- Original upward pulse (client caps at 0.85)
 }
 
--- Synchronized wheel-well smoke / air-release particle effects on BOTH UP and DOWN.
+-- Synchronized, subtle wheel-well air-release mist on BOTH UP and DOWN.
 Config.Particles = {
     Enabled = true,
     SyncRadius = 65.0,
-    EmitIntervalMs = 240,        -- Rate limit while holding Up/Down continuously
+    EmitIntervalMs = 240,        -- Existing sound/network cadence
+    VisualIntervalMs = 750,     -- Minimum interval per vehicle across all visual sources
     Asset = 'core',
-    Effect = 'veh_respray_smoke',
+    Effect = 'ent_sht_steam',    -- Short steam puff instead of dense respray smoke
     Up = {
-        Scale = 0.34,
-        Alpha = 0.55,
-        Color = { r = 0.96, g = 0.95, b = 0.92 }, -- Warm pressurized compressor mist
+        Scale = 0.13,
+        Alpha = 0.20,
+        Color = { r = 0.76, g = 0.76, b = 0.76 }, -- Neutral light gray
         ZOffset = -0.18,
     },
     Down = {
-        Scale = 0.48,
-        Alpha = 0.72,
-        Color = { r = 0.84, g = 0.93, b = 1.00 }, -- Crisp pressurized air-dump smoke
+        Scale = 0.17,
+        Alpha = 0.26,
+        Color = { r = 0.76, g = 0.76, b = 0.76 }, -- Neutral light gray
         ZOffset = -0.24,
     },
     Sound = true,

@@ -1,5 +1,5 @@
 --[[
-    rs-airbags v1.0.12 :: Client Real-Time Pneumatic Suspension, Physics & Smoke PTFX
+    rs-airbags v1.0.20 :: Client Real-Time Pneumatic Suspension, Physics & Smoke PTFX
     - Smooth real-time keyboard UP / DOWN hold (identical feel to LS Customs)
     - Optional upward Show bounce independent of saved air-ride height
     - Synchronized 4-wheel smoke/air-release PTFX on BOTH UP and DOWN
@@ -11,11 +11,21 @@ local AIRBAG_MIN_H = (Config.Airbags and Config.Airbags.MinHeight) or -0.085
 local AIRBAG_MAX_H = (Config.Airbags and Config.Airbags.MaxHeight) or  0.065
 local AIRBAG_RATE  = (Config.Airbags and Config.Airbags.HoldTravelRate) or 0.065
 
+local STATE_KEY = 'rsStandaloneAirbagState'
+local VERSION = GetResourceMetadata(GetCurrentResourceName(), 'version', 0)
+local SeenState = {}
+
 local TrackedHeights = {}     -- [veh] = targetHeight (maintains stance even when parked/empty)
 local ActiveAnimation = {}
 local AnimatingToken = {}     -- [veh] = monotonic token for smooth preset glides
 local SyncedEntities = {}     -- [veh] = last ownership/restore request (retries after late plate assignment)
 local ManualAirbagVeh = nil
+-- Local frame motion is authoritative for this client's own input. Server
+-- echoes acknowledge it; they must not become a second animation.
+local LocalInput = {} -- vehicle -> last sent input and ack (not persisted)
+local InputSequence = 0
+local CustomGlide = {} -- last commanded frame for a remote manual stream
+local KeyStarts = 0
 local AirbagHoldUp = false
 local AirbagHoldDown = false
 local HoldLoopRunning = false
@@ -24,6 +34,7 @@ local InstallApproval, InstallDenied = nil, false
 local InstallPed, InstallToken = nil, nil
 local InstallVehicleNet = nil
 local LastLocalSmokeAt = 0
+local LastVisualMistAt = {} -- per vehicle; merges local, preset and network PTFX requests
 local PhysicsStyle = (Config.Physics and Config.Physics.DefaultStyle == 'show') and 'show' or 'street'
 local LastForceAt = nil
 local BounceCount = 0
@@ -72,8 +83,7 @@ local function hasAirbagsInstalled(veh)
     if not veh or veh == 0 or not DoesEntityExist(veh) then return false end
     local okEnt, ent = pcall(Entity, veh)
     if okEnt and ent and ent.state then
-        if ent.state.rs_airbags_installed == true then return true end
-        local st = ent.state.rsAirbagState
+        local st = ent.state[STATE_KEY]
         if type(st) == 'table' and st.installed == true then return true end
     end
     return false
@@ -132,37 +142,48 @@ local function playAirbagSmokeOnVehicle(veh, direction)
     if not veh or veh == 0 or not DoesEntityExist(veh) then return end
 
     local asset = cfg.Asset or 'core'
-    local effect = cfg.Effect or 'veh_respray_smoke'
+    local effect = cfg.Effect or 'ent_sht_steam'
     local style = (direction == -1) and (cfg.Up or {}) or (cfg.Down or {})
-    local scale = tonumber(style.Scale) or (direction == -1 and 0.34 or 0.48)
-    local alpha = tonumber(style.Alpha) or (direction == -1 and 0.55 or 0.72)
-    local col = style.Color or { r = 0.92, g = 0.95, b = 1.0 }
+    local scale = tonumber(style.Scale) or (direction == -1 and 0.13 or 0.17)
+    local alpha = tonumber(style.Alpha) or (direction == -1 and 0.20 or 0.26)
+    local col = style.Color or { r = 0.76, g = 0.76, b = 0.76 }
     local zOff = tonumber(style.ZOffset) or -0.20
 
-    CreateThread(function()
-        if not loadPtfxAsset(asset) or not DoesEntityExist(veh) then return end
+    -- Share a visual-only cooldown across manual, preset and replicated FX.
+    -- Reserve before starting the asset-loading thread to avoid concurrent bursts.
+    local now = GetGameTimer()
+    local interval = math.max(120, tonumber(cfg.VisualIntervalMs) or 750)
+    local previous = LastVisualMistAt[veh]
+    local emitMist = previous == nil or now < previous or now - previous >= interval
+    if emitMist then LastVisualMistAt[veh] = now end
+    if not emitMist and cfg.Sound == false then return end
 
-        local heading = GetEntityHeading(veh)
-        for i = 1, 4 do
-            local boneIdx = GetEntityBoneIndexByName(veh, WHEEL_BONES[i])
-            local pos
-            if boneIdx and boneIdx ~= -1 then
-                local bPos = GetWorldPositionOfEntityBone(veh, boneIdx)
-                pos = vector3(bPos.x, bPos.y, bPos.z + zOff)
-            else
-                local off = WHEEL_FALLBACK_OFFSETS[i]
-                pos = GetOffsetFromEntityInWorldCoords(veh, off.x, off.y, off.z)
+    CreateThread(function()
+        if not DoesEntityExist(veh) then return end
+        if emitMist and loadPtfxAsset(asset) and DoesEntityExist(veh) then
+            local heading = GetEntityHeading(veh)
+            for i = 1, 4 do
+                local boneIdx = GetEntityBoneIndexByName(veh, WHEEL_BONES[i])
+                local pos
+                if boneIdx and boneIdx ~= -1 then
+                    local bPos = GetWorldPositionOfEntityBone(veh, boneIdx)
+                    pos = vector3(bPos.x, bPos.y, bPos.z + zOff)
+                else
+                    local off = WHEEL_FALLBACK_OFFSETS[i]
+                    pos = GetOffsetFromEntityInWorldCoords(veh, off.x, off.y, off.z)
+                end
+
+                UseParticleFxAssetNextCall(asset)
+                SetParticleFxNonLoopedColour(col.r or 0.76, col.g or 0.76, col.b or 0.76)
+                SetParticleFxNonLoopedAlpha(alpha)
+                local pitch = (direction == -1) and 75.0 or -35.0
+                local yaw = heading + ((i % 2 == 1) and -90.0 or 90.0)
+                StartParticleFxNonLoopedAtCoord(effect, pos.x, pos.y, pos.z, pitch, 0.0, yaw, scale, false, false, false)
             end
 
-            UseParticleFxAssetNextCall(asset)
-            SetParticleFxNonLoopedColour(col.r or 0.95, col.g or 0.95, col.b or 0.95)
-            SetParticleFxNonLoopedAlpha(alpha)
-            local pitch = (direction == -1) and 75.0 or -35.0
-            local yaw = heading + ((i % 2 == 1) and -90.0 or 90.0)
-            StartParticleFxNonLoopedAtCoord(effect, pos.x, pos.y, pos.z, pitch, 0.0, yaw, scale, false, false, false)
-        end
+        end -- visual-only cooldown; sound cadence stays independent
 
-        if cfg.Sound ~= false then
+        if cfg.Sound ~= false and DoesEntityExist(veh) then
             local soundName = (direction == -1) and 'Hydraulics_Up' or 'Hydraulics_Down'
             PlaySoundFromEntity(-1, soundName, veh, 'Lowrider_Super_Mod_Garage_Sounds', false, 0)
         end
@@ -184,7 +205,25 @@ end)
 -- ============================================================================
 -- Smooth Quintic Glide (Presets & Remote Catch-Up) + Real-Time Stance Lock
 -- ============================================================================
-local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom, direction)
+-- Diagnostic wrapper: always forwards exactly the same native arguments.
+-- No change to the original v1.0.12 rendering cadence or physics.
+local HeightTrace
+local function traceHeightWrite(path, veh, height)
+    SetVehicleSuspensionHeight(veh, height)
+    local stream = CustomGlide[veh]
+    if stream then stream.height, stream.at = height, GetGameTimer() end
+    local t = HeightTrace
+    if t and t.veh == veh then
+        t.total = t.total + 1
+        t.paths[path] = (t.paths[path] or 0) + 1
+        t.lastPath, t.lastHeight = path, height
+        t.actualHeight = GetVehicleSuspensionHeight(veh)
+        t.low = math.min(t.low or height, height)
+        t.high = math.max(t.high or height, height)
+    end
+end
+
+local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom, direction, auto)
     if not veh or veh == 0 or not DoesEntityExist(veh) then return end
     local token = (AnimatingToken[veh] or 0) + 1
     AnimatingToken[veh] = token
@@ -192,14 +231,20 @@ local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom
     local goalH = clamp(targetHeight, AIRBAG_MIN_H, AIRBAG_MAX_H)
     TrackedHeights[veh] = goalH
 
-    local startH = GetVehicleSuspensionHeight(veh) or 0.0
+    local now = GetGameTimer()
+    local prior = CustomGlide[veh]
+    local continuing = (isCustom or auto) and prior and now - prior.at <= 500
+    -- Retarget a live remote stream from its last command, not a native reading
+    -- that can be ahead of (or behind) the commanded stance during settling.
+    local startH = continuing and prior.height or (GetVehicleSuspensionHeight(veh) or 0.0)
+    CustomGlide[veh] = (isCustom or auto) and {height=startH, at=now} or nil
     if math.abs(goalH - startH) < 0.0005 then
-        SetVehicleSuspensionHeight(veh, goalH)
+        traceHeightWrite('glide-near', veh, goalH)
         return
     end
 
     ActiveAnimation[veh] = token
-    pcall(ActivatePhysics, veh)
+    if not continuing then pcall(ActivatePhysics, veh) end
 
     local dir = direction
     if not dir or dir == 0 then
@@ -215,7 +260,9 @@ local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom
             local elapsed = GetGameTimer() - started
             local t = math.min(1.0, elapsed / duration)
             local ease
-            if isCustom then
+            if auto then
+                ease = t * t * (3.0 - 2.0 * t)
+            elseif isCustom then
                 ease = t
             else
                 -- Silky quintic ease-in-out
@@ -225,7 +272,7 @@ local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom
             end
 
             local nextH = startH + (goalH - startH) * ease
-            SetVehicleSuspensionHeight(veh, nextH)
+            traceHeightWrite('glide-frame', veh, nextH)
 
             -- Presets are smooth visual glides in both styles; only manual UP bounces.
             if not isCustom and t > 0.08 and t < 0.85 then
@@ -241,7 +288,7 @@ local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom
         end
 
         if AnimatingToken[veh] == token and DoesEntityExist(veh) then
-            SetVehicleSuspensionHeight(veh, goalH)
+            traceHeightWrite('glide-end', veh, goalH)
             TrackedHeights[veh] = goalH
         end
         if ActiveAnimation[veh] == token then ActiveAnimation[veh] = nil end
@@ -249,35 +296,60 @@ local function animateAirbagHeight(veh, targetHeight, durationOverride, isCustom
 end
 
 -- OneSync StateBag Listener (syncs height across all players & keeps parked stance)
-AddStateBagChangeHandler('rsAirbagState', nil, function(bagName, _, value)
-    if type(value) ~= 'table' then return end
-    local veh = GetEntityFromStateBagName(bagName)
-    if not veh or veh == 0 or not DoesEntityExist(veh) or GetEntityType(veh) ~= 2 then return end
+local function acceptHeight(veh, value)
+    if type(value) ~= 'table' or type(value.height) ~= 'number'
+        or type(value.instance) ~= 'string' or type(value.seq) ~= 'number'
+        or value.writer ~= GetCurrentResourceName() .. ':' .. VERSION then return end
+    local netId = NetworkGetNetworkIdFromEntity(veh)
+    local prior = SeenState[veh]
+    if prior and prior.net == netId and prior.instance == value.instance and prior.seq >= value.seq then return end
+    SeenState[veh] = {net=netId, instance=value.instance, seq=value.seq}
 
     if value.installed ~= true then
         TrackedHeights[veh] = nil
+        LocalInput[veh], CustomGlide[veh] = nil, nil
         ActiveAnimation[veh] = nil
         AnimatingToken[veh] = (AnimatingToken[veh] or 0) + 1
-        SetVehicleSuspensionHeight(veh, 0.0)
+        traceHeightWrite('state-remove', veh, 0.0)
         return
     end
 
-    if type(value.height) ~= 'number' then return end
     local firstSeen = TrackedHeights[veh] == nil
-    if ManualAirbagVeh ~= veh then TrackedHeights[veh] = clamp(value.height, AIRBAG_MIN_H, AIRBAG_MAX_H) end
-
-    if ManualAirbagVeh == veh then
+    local input = LocalInput[veh]
+    local ownEcho = input and input.net == NetworkGetNetworkIdFromEntity(veh)
+        and value.actor == GetPlayerServerId(PlayerId()) and type(value.inputSeq) == 'number'
+        and value.inputSeq <= input.seq and not value.auto
+    if ownEcho then
+        input.echoes = input.echoes + 1
+        if value.inputSeq == input.seq and input.final and not value.live and not value.restore then input.ack = value.inputSeq end
         return
     end
+    if ManualAirbagVeh == veh then return end
+    -- A late park packet must not move a vehicle whose local driver returned.
+    if value.auto == 'park' and GetPedInVehicleSeat(veh, -1) == PlayerPedId() then return end
+    local goal = clamp(value.height, AIRBAG_MIN_H, AIRBAG_MAX_H)
+    if not firstSeen and math.abs(TrackedHeights[veh] - goal) < 0.00001 then return end
+    TrackedHeights[veh] = goal
 
-    if value.restore or firstSeen then
+    if firstSeen then
         AnimatingToken[veh] = (AnimatingToken[veh] or 0) + 1
         ActiveAnimation[veh] = nil
-        SetVehicleSuspensionHeight(veh, TrackedHeights[veh])
+        traceHeightWrite('state-restore', veh, goal)
+    elseif value.auto == 'park' or value.auto == 'raise' then
+        local cfg = Config.AutoPark or {}
+        local duration = value.auto == 'park' and (cfg.LowerDurationMs or 4500) or (cfg.RaiseDurationMs or 3500)
+        animateAirbagHeight(veh, goal, duration, false, value.dir, true)
     elseif value.mode == 'custom' then
         animateAirbagHeight(veh, value.height, value.live and 160 or 110, true, value.dir)
     else
         animateAirbagHeight(veh, value.height, (Config.Airbags and Config.Airbags.PresetDurationMs) or 1550, false, value.dir)
+    end
+end
+
+AddStateBagChangeHandler(STATE_KEY, nil, function(bagName, _, value)
+    local veh = GetEntityFromStateBagName(bagName)
+    if veh and veh ~= 0 and DoesEntityExist(veh) and GetEntityType(veh) == 2 then
+        acceptHeight(veh, value)
     end
 end)
 
@@ -306,7 +378,7 @@ CreateThread(function()
                 local v = vehicles[i]
                 if DoesEntityExist(v) and #(pedPos - GetEntityCoords(v)) <= radius then
                     local okEnt, ent = pcall(Entity, v)
-                    local st = okEnt and ent and ent.state and ent.state.rsAirbagState
+                    local st = okEnt and ent and ent.state and ent.state[STATE_KEY]
                     if NetworkGetEntityIsNetworked(v) then
                         local id = NetworkGetNetworkIdFromEntity(v)
                         local plate = GetVehicleNumberPlateText(v)
@@ -315,17 +387,17 @@ CreateThread(function()
                             candidates[v] = {id=id,plate=plate,at=prior and prior.at or 0, priority=(v == GetVehiclePedIsIn(ped,false) and 2 or (TrackedHeights[v] ~= nil and 1 or 0))}
                         end
                     end
-                    if type(st) == 'table' and st.installed == true and type(st.height) == 'number' then
-                        if v ~= ManualAirbagVeh then TrackedHeights[v] = clamp(st.height, AIRBAG_MIN_H, AIRBAG_MAX_H) end
-                    elseif type(st) == 'table' and st.installed == false then
-                        if TrackedHeights[v] then
-                            AnimatingToken[v] = (AnimatingToken[v] or 0) + 1
-                            SetVehicleSuspensionHeight(v, 0.0)
-                        end
-                        TrackedHeights[v], ActiveAnimation[v] = nil, nil
-
-                    end
+                    acceptHeight(v, st)
                 end
+            end
+            for v, state in pairs(SeenState) do
+                if not DoesEntityExist(v) or NetworkGetNetworkIdFromEntity(v) ~= state.net then
+                    SeenState[v], TrackedHeights[v], ActiveAnimation[v], CustomGlide[v] = nil, nil, nil, nil
+                    AnimatingToken[v] = (AnimatingToken[v] or 0) + 1
+                end
+            end
+            for v, at in pairs(LastVisualMistAt) do
+                if not DoesEntityExist(v) or now - at > 10000 or now < at then LastVisualMistAt[v] = nil end
             end
             -- Prune deleted vehicles from caches
             for v in pairs(TrackedHeights) do
@@ -337,6 +409,12 @@ CreateThread(function()
             -- Cancelled/removal animations may leave a token after their tracked height was cleared.
             for v in pairs(AnimatingToken) do
                 if not DoesEntityExist(v) then AnimatingToken[v], ActiveAnimation[v] = nil, nil end
+            end
+            for v in pairs(LocalInput) do
+                if not DoesEntityExist(v) or NetworkGetNetworkIdFromEntity(v) ~= LocalInput[v].net then LocalInput[v] = nil end
+            end
+            for v in pairs(CustomGlide) do
+                if not DoesEntityExist(v) or now - CustomGlide[v].at > 500 then CustomGlide[v] = nil end
             end
             for v in pairs(SyncedEntities) do
                 if not DoesEntityExist(v) then
@@ -368,7 +446,7 @@ CreateThread(function()
                     if curH and math.abs(curH - targetH) > 0.0006 then
                         -- Only override if no preset animation is actively gliding it
                         if not ActiveAnimation[veh] then
-                            SetVehicleSuspensionHeight(veh, targetH)
+                            traceHeightWrite('stance-hold', veh, targetH)
                         end
                     end
                 end
@@ -382,6 +460,14 @@ end)
 -- ============================================================================
 -- Real-Time Smooth Keyboard UP / DOWN Hold Loop (0.00ms idle when not held)
 -- ============================================================================
+local function sendManualHeight(veh, netId, height, finalCommit, dir)
+    InputSequence = InputSequence + 1
+    local old = LocalInput[veh]
+    LocalInput[veh] = {net=netId, seq=InputSequence, ack=old and old.ack,
+        echoes=old and old.echoes or 0, final=finalCommit, height=height}
+    TriggerServerEvent('rs-airbags:server:setHeight', netId, height, finalCommit, dir, InputSequence)
+end
+
 local function startAirbagHoldLoop()
     if HoldLoopRunning then return end
     HoldLoopRunning = true
@@ -390,7 +476,7 @@ local function startAirbagHoldLoop()
         local lastSync = 0
         local currentVeh = nil
         local currentH = nil
-        local didMove = false
+        local sentInput = false
         local wokePhysics = false
         local lastDir = 0
         local syncInterval = (Config.Airbags and Config.Airbags.SyncIntervalMs) or 160
@@ -423,6 +509,7 @@ local function startAirbagHoldLoop()
             if currentVeh ~= veh then
                 currentVeh = veh
                 ManualAirbagVeh = veh
+                CustomGlide[veh] = nil
                 AnimatingToken[veh] = (AnimatingToken[veh] or 0) + 1
                 ActiveAnimation[veh] = nil
                 currentH = clamp(GetVehicleSuspensionHeight(veh) or TrackedHeights[veh] or 0.0, AIRBAG_MIN_H, AIRBAG_MAX_H)
@@ -443,9 +530,11 @@ local function startAirbagHoldLoop()
                 local moved = nextH ~= currentH
                 if moved then
                     currentH = nextH
-                    didMove = true
-                    TrackedHeights[veh] = currentH
-                    SetVehicleSuspensionHeight(veh, currentH)
+                end
+                TrackedHeights[veh] = currentH
+                local nativeH = GetVehicleSuspensionHeight(veh)
+                if moved or (nativeH and math.abs(nativeH - currentH) > 0.0006) then
+                    traceHeightWrite(moved and 'manual-frame' or 'manual-limit', veh, currentH)
                 end
 
                 -- At the upper limit, manual UP still produces the same grounded
@@ -464,11 +553,12 @@ local function startAirbagHoldLoop()
                     end
                 end
 
-                if moved and now - lastSync >= syncInterval then
+                if not sentInput or (moved and now - lastSync >= syncInterval) then
                     lastSync = now
                     local netId = NetworkGetNetworkIdFromEntity(veh)
                     if netId and netId ~= 0 then
-                        TriggerServerEvent('rs-airbags:server:setHeight', netId, currentH, false, dir)
+                        sendManualHeight(veh, netId, currentH, false, dir)
+                        sentInput = true
                     end
                 end
             end
@@ -476,13 +566,13 @@ local function startAirbagHoldLoop()
             Wait(0)
         end
 
-        if didMove and currentVeh and DoesEntityExist(currentVeh) and hasAirbagsInstalled(currentVeh) and currentH ~= nil then
+        if sentInput and currentVeh and DoesEntityExist(currentVeh) and hasAirbagsInstalled(currentVeh) and currentH ~= nil then
             TrackedHeights[currentVeh] = currentH
-            SetVehicleSuspensionHeight(currentVeh, currentH)
+            traceHeightWrite('manual-final', currentVeh, currentH)
             local netId = NetworkGetNetworkIdFromEntity(currentVeh)
             if netId and netId ~= 0 then
                 -- Final commit saves exact height to StateBag + Server KVP
-                TriggerServerEvent('rs-airbags:server:setHeight', netId, currentH, true, lastDir)
+                sendManualHeight(currentVeh, netId, currentH, true, lastDir)
             end
         end
 
@@ -492,31 +582,33 @@ local function startAirbagHoldLoop()
 end
 
 -- Keybindings
-RegisterCommand('+rsairbag_up', function()
+RegisterCommand('+rsstandalone_airbag_up', function()
     if IsPauseMenuActive() or IsNuiFocused() then return end
     local ped = PlayerPedId()
     local veh = GetVehiclePedIsIn(ped, false)
     if not veh or veh == 0 or GetPedInVehicleSeat(veh, -1) ~= ped then return end
     if not hasAirbagsInstalled(veh) then return end
+    KeyStarts = KeyStarts + 1
     AirbagHoldUp = true
     startAirbagHoldLoop()
 end, false)
 
-RegisterCommand('-rsairbag_up', function()
+RegisterCommand('-rsstandalone_airbag_up', function()
     AirbagHoldUp = false
 end, false)
 
-RegisterCommand('+rsairbag_down', function()
+RegisterCommand('+rsstandalone_airbag_down', function()
     if IsPauseMenuActive() or IsNuiFocused() then return end
     local ped = PlayerPedId()
     local veh = GetVehiclePedIsIn(ped, false)
     if not veh or veh == 0 or GetPedInVehicleSeat(veh, -1) ~= ped then return end
     if not hasAirbagsInstalled(veh) then return end
+    KeyStarts = KeyStarts + 1
     AirbagHoldDown = true
     startAirbagHoldLoop()
 end, false)
 
-RegisterCommand('-rsairbag_down', function()
+RegisterCommand('-rsstandalone_airbag_down', function()
     AirbagHoldDown = false
 end, false)
 
@@ -550,8 +642,8 @@ RegisterCommand('airbagstyle', function(_, args)
     notify(style == 'street' and 'Street: smooth air ride.' or 'Show: UP bounces; DOWN lowers smoothly.', 'inform')
 end, false)
 
-RegisterKeyMapping('+rsairbag_up',    'RS Airbags: Raise Suspension (Hold)',         'keyboard', (Config.Airbags and Config.Airbags.Keys and Config.Airbags.Keys.Raise) or 'UP')
-RegisterKeyMapping('+rsairbag_down',  'RS Airbags: Lower Suspension (Hold)',         'keyboard', (Config.Airbags and Config.Airbags.Keys and Config.Airbags.Keys.Lower) or 'DOWN')
+RegisterKeyMapping('+rsstandalone_airbag_up',    'RS Airbags: Raise Suspension (Hold)',         'keyboard', (Config.Airbags and Config.Airbags.Keys and Config.Airbags.Keys.Raise) or 'UP')
+RegisterKeyMapping('+rsstandalone_airbag_down',  'RS Airbags: Lower Suspension (Hold)',         'keyboard', (Config.Airbags and Config.Airbags.Keys and Config.Airbags.Keys.Lower) or 'DOWN')
 RegisterKeyMapping('rsairbags_cycle', 'RS Airbags: Cycle Preset (Bag / Drive / Lift)', 'keyboard', (Config.Airbags and Config.Airbags.Keys and Config.Airbags.Keys.Cycle) or 'J')
 
 -- ============================================================================
@@ -610,7 +702,7 @@ end
 local function performInstall(asMechanic, targetVeh)
     if Installing then return end
     if type(AirbagCinematic) ~= 'table' or type(AirbagCinematic.run) ~= 'function' or type(Config.Cinematic) ~= 'table' then
-        print('[rs-airbags install] ERROR: cinematic module/config missing; install the complete 1.0.12 resource.')
+        print('[rs-airbags install] ERROR: cinematic module/config missing; install the complete 1.0.20 resource.')
         notify('Airbag cinematic unavailable. Installation cancelled.', 'error')
         return
     end
@@ -641,7 +733,7 @@ local function performInstall(asMechanic, targetVeh)
     local token = InstallApproval.token
     InstallToken, InstallPed = token, ped
     local duration = Config.Item.InstallTimeMs or 5000
-    print(('[rs-airbags install] 1.0.12 entering cinematic | net=%s duration=%d'):format(netId, duration))
+    print(('[rs-airbags install] 1.0.20 entering cinematic | net=%s duration=%d'):format(netId, duration))
     local voiceStarted = false
     local ran, okInstall = pcall(AirbagCinematic.run, ped, veh, InstallApproval.profile, duration, function()
         return InstallDenied or not seatedForInstall(ped, veh) or not installSpeedOK(veh)
@@ -791,6 +883,34 @@ RegisterCommand('airbagstatus', function()
     AirbagCinematic.status()
     TriggerServerEvent('rs-airbags:server:diagnostic', netId)
 end, false)
+-- Opt-in, bounded F8 trace; never changes any control, statebag or save.
+RegisterCommand('airbagtrace', function()
+    if HeightTrace then HeightTrace = nil; print('[rs-airbags trace] stopped'); return end
+    local veh = GetVehiclePedIsIn(PlayerPedId(), false)
+    if veh == 0 or not DoesEntityExist(veh) then print('[rs-airbags trace] Sit in the vehicle first'); return end
+    local t = {veh=veh, net=NetworkGetNetworkIdFromEntity(veh), total=0, paths={}, started=GetGameTimer()}
+    HeightTrace = t
+    print(('[rs-airbags trace] 20 seconds | resource=%s version=1.0.20 | raise, release, exit, return'):format(GetCurrentResourceName()))
+    CreateThread(function()
+        local previous = 0
+        while HeightTrace == t and DoesEntityExist(veh) and NetworkGetNetworkIdFromEntity(veh) == t.net and GetGameTimer()-t.started < 20000 do
+            local state = Entity(veh).state
+            local legacy = state.rsAirbagState
+            local st = state[STATE_KEY]
+            if type(st) ~= 'table' then st = {} end
+            local counts = {}
+            local input = LocalInput[veh] or {}
+            for path,count in pairs(t.paths) do counts[#counts+1] = path..':'..count end
+            table.sort(counts)
+            print(('[rs-airbags trace] ms=%d net=%s native=%.5f target=%s bag=%s mode=%s auto=%s drive=%s parked=%s writer=%s instance=%s seq=%s transition=%s reason=%s serverMs=%s legacyMode=%s legacyHeight=%s installed=%s ownerControl=%s driver=%s up=%s down=%s anim=%s writes=%d (+%d) last=%s cmd=%s actual=%s range=%s..%s paths=%s keys=%d sent=%s ack=%s echoes=%d actor=%s packet=%s'):format(
+                GetGameTimer()-t.started, tostring(t.net), GetVehicleSuspensionHeight(veh), tostring(TrackedHeights[veh]), tostring(st.height), tostring(st.mode), tostring(st.auto), tostring(st.driveHeight), tostring(st.parked), tostring(st.writer), tostring(st.instance), tostring(st.seq), tostring(st.transition), tostring(st.reason), tostring(st.updatedAt), tostring(type(legacy)=='table' and legacy.mode), tostring(type(legacy)=='table' and legacy.height), tostring(st.installed), tostring(NetworkHasControlOfEntity(veh)), tostring(GetPedInVehicleSeat(veh,-1)==PlayerPedId()), tostring(AirbagHoldUp), tostring(AirbagHoldDown), tostring(ActiveAnimation[veh]~=nil), t.total, t.total-previous, tostring(t.lastPath), tostring(t.lastHeight), tostring(t.actualHeight), tostring(t.low), tostring(t.high), table.concat(counts,','), KeyStarts, tostring(input.seq), tostring(input.ack), input.echoes or 0, tostring(st.actor), tostring(st.inputSeq)))
+            previous, t.paths, t.low, t.high = t.total, {}, nil, nil
+            Wait(250)
+        end
+        if HeightTrace == t then HeightTrace = nil; print('[rs-airbags trace] finished') end
+    end)
+end, false)
+
 RegisterNetEvent('rs-airbags:client:diagnostic', function(line) if source == 65535 then print('[rs-airbags server] ' .. tostring(line)) end end)
 AddEventHandler('onResourceStop', function(name)
     if name ~= GetCurrentResourceName() then return end
@@ -802,4 +922,4 @@ AddEventHandler('onResourceStop', function(name)
     if GetResourceState('qb-target') == 'started' then pcall(function() exports['qb-target']:RemoveGlobalVehicle('Install Pneumatic Airbag Kit') end) end
 end)
 
-print('[rs-airbags install] 1.0.12 main handler loaded | cinematic='..tostring(type(AirbagCinematic)=='table' and type(AirbagCinematic.run)=='function' and type(Config.Cinematic)=='table'))
+print('[rs-airbags install] 1.0.20 main handler loaded | cinematic='..tostring(type(AirbagCinematic)=='table' and type(AirbagCinematic.run)=='function' and type(Config.Cinematic)=='table'))

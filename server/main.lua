@@ -1,5 +1,5 @@
 --[[
-    rs-airbags v1.0.12 :: Server Authority, Persistence & Multi-Framework Bridge
+    rs-airbags v1.0.20 :: Server Authority, Persistence & Multi-Framework Bridge
     - Self-contained Qbox / QBCore / ESX / Standalone + ox_inventory / qb-inventory / qs-inventory
     - Purchased vehicle identity with synchronous KVP persistence for installed status and exact stance
     - Server-validated statebag replication & rate-limited PTFX broadcast within same routing bucket
@@ -7,6 +7,12 @@
 
 local PlateStore = {}
 local SmokeCooldowns = {}
+local RESOURCE = GetCurrentResourceName()
+local VERSION = GetResourceMetadata(RESOURCE, 'version', 0)
+local STATE_KEY = 'rsStandaloneAirbagState'
+local INSTANCE = ('%s:%d:%d'):format(RESOURCE, os.time(), GetGameTimer())
+local publishSequence = 0
+
 local Records, Pending, Locks, Limits, Dirty = {}, {}, {}, {}, {}
 local sequence = 0
 local Starting = {}
@@ -46,6 +52,16 @@ local function loadPersisted(key)
     if PlateStore[key] ~= nil then return PlateStore[key] or nil end
     local raw = GetResourceKvpString(key)
     local ok, decoded = pcall(json.decode, raw or '')
+    -- Recover the player's stored pre-parking height from v1.0.13–1.0.16.
+    -- Leave the KVP untouched until the next normal validated save.
+    if ok and type(decoded) == 'table' and decoded.installed == true and decoded.parked == true and decoded.parkSchema ~= 1 then
+        local h = decoded.driveHeight
+        if type(h) == 'number' and h == h and math.abs(h) ~= math.huge then
+            decoded.height = clamp(h, Config.Airbags.MinHeight, Config.Airbags.MaxHeight)
+            local m = decoded.driveMode
+            decoded.mode = (m == 'bagged' or m == 'drive' or m == 'lift' or m == 'custom') and m or 'custom'
+        end
+    end
     PlateStore[key] = ok and type(decoded) == 'table' and decoded or false
     return PlateStore[key] or nil
 end
@@ -190,7 +206,7 @@ local function registerUsable()
             end)
         end
     end
-    print(('[rs-airbags] v1.0.12 ready | framework=%s | inventory=%s | item=%s'):format(
+    print(('[rs-airbags] v1.0.20 ready | framework=%s | inventory=%s | item=%s'):format(
         fw, started('ox_inventory') and 'ox_inventory' or 'framework', itemName
     ))
 end
@@ -334,7 +350,8 @@ local function getRecord(veh)
     if r and r.key == key and r.net == NetworkGetNetworkIdFromEntity(veh) then return r end
     local saved = loadPersisted(key)
     r = { key = key, net = NetworkGetNetworkIdFromEntity(veh), installed = saved and saved.installed == true or false,
-        height = clamp(saved and saved.height or 0.0, Config.Airbags.MinHeight, Config.Airbags.MaxHeight), mode = saved and type(saved.mode) == 'string' and saved.mode or 'drive' }
+        height = clamp(saved and saved.height or 0.0, Config.Airbags.MinHeight, Config.Airbags.MaxHeight), mode = saved and type(saved.mode) == 'string' and saved.mode or 'drive',
+        parked = saved and saved.parkSchema == 1 and saved.parked == true and (Config.AutoPark or {}).Enabled ~= false or false }
     Records[veh] = r
     return r
 end
@@ -343,9 +360,9 @@ local function isVehicleAirbagInstalled(veh)
 end
 local function flush(veh, r)
     if not r or not r.key then return end
-    -- Preserve original KVP schema; use captured identity even after entity deletion.
+    -- Preserve the driving height and park flag separately; use captured identity.
     if r.installed then
-        local data = { installed = true, height = r.height, mode = r.mode }
+        local data = { installed = true, height = r.height, mode = r.mode, parked = r.parked == true, parkSchema = 1 }
         PlateStore[r.key] = data
         SetResourceKvp(r.key, json.encode(data))
     else
@@ -354,33 +371,65 @@ local function flush(veh, r)
     end
     Dirty[veh] = nil
 end
-local function applyVehicleAirbagState(veh, installed, height, mode, live, direction)
-    local ab = Config.Airbags or {}
-    local minH = tonumber(ab.MinHeight) or -0.085
-    local maxH = tonumber(ab.MaxHeight) or  0.065
-    height = clamp(height or 0.0, minH, maxH)
-
+local function parkingHeight(veh)
+    local cfg = Config.AutoPark or {}
+    local model = modelHash(GetEntityModel(veh))
+    for key, value in pairs(cfg.ModelHeights or {}) do
+        if modelHash(key) == model and type(value) == 'number' and value == value and math.abs(value) ~= math.huge then
+            return clamp(value, Config.Airbags.MinHeight, Config.Airbags.MaxHeight)
+        end
+    end
+    return Config.Airbags.MaxHeight
+end
+local function visibleHeight(veh, r)
+    if r.parked then return parkingHeight(veh) end
+    return r.height
+end
+local function publishHeight(veh, r, live, direction, auto, reason, actor, inputSeq)
+    publishSequence = publishSequence + 1
     local payload = {
-        installed = installed == true,
-        height = height,
-        mode = tostring(mode or 'custom'),
-        live = live == true,
-        dir = tonumber(direction) or 0,
-        updatedAt = GetGameTimer(),
+        installed = r.installed == true,
+        height = visibleHeight(veh, r),
+        mode = r.parked and 'bagged' or r.mode,
+        driveHeight = r.height, driveMode = r.mode, parked = r.parked == true,
+        live = live == true, dir = direction or 0, auto = auto,
+        actor = actor, inputSeq = inputSeq,
+        writer = RESOURCE .. ':' .. VERSION, instance = INSTANCE,
+        seq = publishSequence, transition = auto and publishSequence or nil,
+        reason = reason, updatedAt = GetGameTimer(),
     }
-
+    r.hydrated, r.payload = true, payload
+    local state = Entity(veh).state
+    local legacy = state.rsAirbagState
+    if type(legacy) == 'table' and (
+        (type(legacy.writer) == 'string' and legacy.writer:sub(1, #RESOURCE + 1) == RESOURCE .. ':')
+        or (r.installed and state.rs_airbags_installed == true and state.rs_lscustoms_airbags ~= true
+            and legacy.mode == 'custom' and legacy.writer == nil)
+    ) then
+        -- Retire the old standalone packet on vehicles with an existing kit.
+        -- Leave an independently installed LS Customs kit's packet with its owner.
+        state:set('rsAirbagState', nil, true)
+    end
+    if state.rs_airbags_installed ~= payload.installed then
+        state:set('rs_airbags_installed', payload.installed, true)
+    end
+    state:set(STATE_KEY, payload, true)
+    if Config.Debug or GetConvarInt('rs_airbags_trace', 0) == 1 then
+        print(('[rs-airbags write] writer=%s instance=%s net=%s seq=%d transition=%s reason=%s ms=%d target=%.5f drive=%.5f parked=%s actor=%s input=%s'):format(
+            payload.writer, INSTANCE, tostring(r.net), payload.seq, tostring(payload.transition), tostring(reason),
+            payload.updatedAt, payload.height, r.height, tostring(r.parked), tostring(actor), tostring(inputSeq)))
+    end
+    return payload
+end
+local function applyVehicleAirbagState(veh, installed, height, mode, live, direction, actor, inputSeq)
     local r = getRecord(veh)
     if not r.key then return nil end
-    r.installed, r.height, r.mode, r.hydrated = payload.installed, payload.height, payload.mode, true
-    local ent = Entity(veh)
-    if ent and ent.state then
-        ent.state:set('rs_airbags_installed', installed == true, true)
-        ent.state:set('rsAirbagState', payload, true)
-    end
-
-    -- Synchronous KVP commit of every accepted height; no unsaved debounce window.
+    r.installed = installed == true
+    r.height = clamp(height or 0.0, Config.Airbags.MinHeight, Config.Airbags.MaxHeight)
+    r.mode = tostring(mode or 'custom')
+    r.parked = false
+    local payload = publishHeight(veh, r, live, direction, nil, actor and (live and 'manual' or 'manual-final') or mode, actor, inputSeq)
     flush(veh, r)
-
     return payload
 end
 
@@ -421,16 +470,18 @@ local function hydrate(veh)
     local o = refreshOwnership(veh, false)
     if Checking[veh] or not DoesEntityExist(veh) then return end
     local r = getRecord(veh)
+    local state = Entity(veh).state
+    local current = state[STATE_KEY]
     if o and r.installed then
-        local st = Entity(veh).state.rsAirbagState
-        if not r.hydrated or Entity(veh).state.rs_airbags_installed ~= true or type(st) ~= "table" or st.installed ~= true or st.height ~= r.height or st.mode ~= r.mode then
-            r.hydrated = true
-            Entity(veh).state:set('rs_airbags_installed', true, true)
-            Entity(veh).state:set('rsAirbagState', {installed=true,height=r.height,mode=r.mode,dir=0,restore=true}, true)
+        if not r.payload then
+            publishHeight(veh, r, false, 0, nil, 'hydrate')
+        elseif type(current) ~= 'table' or current.instance ~= INSTANCE or current.seq ~= r.payload.seq then
+            -- Restore the same snapshot. A repair cannot create an animation.
+            state:set(STATE_KEY, r.payload, true)
         end
-    elseif Entity(veh).state.rs_airbags_installed or (type(Entity(veh).state.rsAirbagState) == "table" and Entity(veh).state.rsAirbagState.installed == true) then
-        Entity(veh).state:set('rs_airbags_installed', false, true)
-        Entity(veh).state:set('rsAirbagState', {installed=false,height=0.0,mode='stock'}, true)
+    elseif state.rs_airbags_installed == true or (type(current) == 'table' and current.installed == true) then
+        r.installed, r.parked, r.height, r.mode = false, false, 0.0, 'stock'
+        publishHeight(veh, r, false, 0, nil, 'invalidate')
     end
 end
 RegisterNetEvent('rs-airbags:server:syncPlate', function(netId)
@@ -441,27 +492,77 @@ RegisterNetEvent('rs-airbags:server:syncPlate', function(netId)
     hydrate(veh)
 end)
 
+-- Server observes the seat; no client-supplied parking height or extra native writer.
+local function autoParkStep(veh, r, now, cfg)
+    if not r.installed or not r.hydrated or not r.key or identity(veh) ~= r.key or Locks[veh] or IdentityLocks[r.key] then return end
+    local seat = GetPedInVehicleSeat(veh, -1)
+    if seat and seat ~= 0 then
+        r.hadDriver, r.emptySince, r.stationarySince = true, nil, nil
+        if r.parked then
+            r.parked = false
+            publishHeight(veh, r, false, 0, 'raise', 'driver-return')
+            flush(veh, r)
+        end
+        return
+    end
+    if seat ~= 0 or not r.hadDriver or r.parked then return end
+    r.emptySince = r.emptySince or now
+    if GetEntitySpeed(veh) > (cfg.MaxParkSpeedMps or 0.5) then r.stationarySince = nil; return end
+    r.stationarySince = r.stationarySince or now
+    if now - r.emptySince < (cfg.ExitDelayMs or 1250) or now - r.stationarySince < (cfg.StationaryMs or 500) then return end
+    r.parked = true
+    publishHeight(veh, r, false, 0, 'park', 'driver-exit')
+    flush(veh, r)
+end
+CreateThread(function()
+    while true do
+        Wait(200)
+        local cfg = Config.AutoPark or {}
+        if cfg.Enabled ~= false then
+            local now = GetGameTimer()
+            for veh, r in pairs(Records) do
+                if DoesEntityExist(veh) then autoParkStep(veh, r, now, cfg) end
+            end
+        end
+    end
+end)
+
 -- Real-time keyboard UP / DOWN height update + smoke PTFX broadcast
-RegisterNetEvent('rs-airbags:server:setHeight', function(netId, height, finalCommit, direction)
+RegisterNetEvent('rs-airbags:server:setHeight', function(netId, height, finalCommit, direction, inputSeq)
     local src = source
     if type(height) ~= 'number' or height ~= height or math.abs(height) == math.huge or type(finalCommit) ~= 'boolean' then return end
+    if type(inputSeq) ~= 'number' or inputSeq < 1 or inputSeq > 2147483647 or inputSeq % 1 ~= 0 then return end
     if not allow(src, finalCommit and 'commit' or 'height', 100) then return end
     local veh = resolveVehicle(netId)
     if not veh or Locks[veh] or not isVehicleAirbagInstalled(veh) or IdentityLocks[identity(veh)] then return end
     height = clamp(height, Config.Airbags.MinHeight, Config.Airbags.MaxHeight)
 
-    if isDriverOf(src, veh) then
+    local r = getRecord(veh)
+    r.inputSequences = r.inputSequences or {}
+    if inputSeq <= (r.inputSequences[src] or 0) then return end
+    local driving = isDriverOf(src, veh)
+    if driving then
+        r.hadDriver, r.emptySince, r.stationarySince = true, nil, nil
         if not finalCommit then RecentDriver[veh] = {src=src, at=GetGameTimer(), key=identity(veh), height=height} end
     else
         local last = RecentDriver[veh]
         if not finalCommit or not last or last.src ~= src or last.key ~= identity(veh) or GetGameTimer()-last.at > 1000
             or GetPedInVehicleSeat(veh,-1) ~= 0 or not isNearVehicle(src,veh,5.0) or math.abs(height-last.height) > 0.025 then return end
     end
-    if finalCommit then RecentDriver[veh] = nil end
+    r.inputSequences[src] = inputSeq
+    if finalCommit then
+        RecentDriver[veh] = nil
+        if Config.Debug then print(('[rs-airbags %s final] net=%s src=%s height=%.5f'):format(GetCurrentResourceName(), netId, src, height)) end
+    end
     local dir = tonumber(direction) or 0
     if dir ~= -1 and dir ~= 1 then dir = 0 end
 
-    applyVehicleAirbagState(veh, true, height, 'custom', finalCommit ~= true, dir)
+    if r.parked and not driving then
+        r.height, r.mode = height, 'custom'
+        flush(veh, r)
+    else
+        applyVehicleAirbagState(veh, true, height, 'custom', finalCommit ~= true, dir, src, inputSeq)
+    end
     if dir ~= 0 then
         broadcastSmoke(src, netId, veh, dir)
     end
@@ -687,6 +788,9 @@ end, false)
 
 AddEventHandler('playerDropped', function()
     SmokeCooldowns[source], Limits[source], Starting[source] = nil, nil, nil
+    for _, r in pairs(Records) do
+        if r.inputSequences then r.inputSequences[source] = nil end
+    end
     for veh, src in pairs(Locks) do if src == source and not (Pending[src] or {}).completing then Locks[veh] = nil end end
     if Pending[source] and Pending[source].completing then Pending[source].disconnected = true else release(source) end
 end)
@@ -747,7 +851,7 @@ RegisterNetEvent('rs-airbags:server:diagnostic', function(netId)
     local veh = resolveVehicle(netId)
     if not veh or not isNearVehicle(src, veh, 10.0) then return end
     local r = getRecord(veh)
-    local line = ('net=%s plate=%s model=%s installed=%s height=%.4f mode=%s owner=%s driver=%s kit=%s pending=%s dirty=%s framework=%s purchased=%s key=%s'):format(netId, GetVehicleNumberPlateText(veh), GetEntityModel(veh), tostring(r.installed), r.height, r.mode, NetworkGetEntityOwner(veh), tostring(isDriverOf(src, veh)), tostring(itemCount(src, Config.Item.Name)), tostring(Locks[veh] ~= nil), tostring(Dirty[veh] ~= nil), getFramework(), tostring(currentOwnership(veh) ~= nil), tostring(r.key))
+    local line = ('net=%s plate=%s model=%s installed=%s height=%.4f mode=%s parked=%s visual=%.4f owner=%s driver=%s kit=%s pending=%s dirty=%s framework=%s purchased=%s key=%s'):format(netId, GetVehicleNumberPlateText(veh), GetEntityModel(veh), tostring(r.installed), r.height, r.mode, tostring(r.parked), visibleHeight(veh,r), NetworkGetEntityOwner(veh), tostring(isDriverOf(src, veh)), tostring(itemCount(src, Config.Item.Name)), tostring(Locks[veh] ~= nil), tostring(Dirty[veh] ~= nil), getFramework(), tostring(currentOwnership(veh) ~= nil), tostring(r.key))
     print('[rs-airbags] ' .. line)
     TriggerClientEvent('rs-airbags:client:diagnostic', src, line)
 end)

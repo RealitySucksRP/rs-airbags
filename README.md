@@ -1,13 +1,11 @@
-# RS Airbags 1.0.12
+# RS Airbags
 
-[![RS Airbags pneumatic suspension preview](docs/images/rs-airbags-cover.webp)](https://reality-sucks-rp-webstore.tebex.io/package/7869015)
+![RS Airbags artwork](docs/images/rs-airbags-cover.webp)
 
-[Download the full-source ZIP](https://github.com/RealitySucksRP/rs-airbags/releases/latest/download/rs-airbags.zip) · [Tebex listing](https://reality-sucks-rp-webstore.tebex.io/package/7869015) · [Browse free scripts](https://reality-sucks-rp-webstore.tebex.io/category/free-scripts) · [Reality Sucks RP](https://realitysucksrp.github.io/)
+Pneumatic air suspension for FiveM, with smooth ride-height control, hydraulic-style Show mode, automatic parking stance, saved presets, synchronized air-release sounds, and mechanic installation and removal.
 
-Free, full-source pneumatic air suspension and hydraulic-style Show mode for FiveM. One purchasable kit per vehicle. Street provides smooth adjustable ride height; Show adds repeatable upward bouncing, without affecting smooth lowering. Includes a front-facing in-car installation cinematic, local voice announcements, persistent stance, mechanic removal, and configurable key bindings.
+[Download ZIP](https://github.com/RealitySucksRP/rs-airbags/releases/latest/download/rs-airbags.zip) · [GitHub](https://github.com/RealitySucksRP/rs-airbags) · [Website](https://realitysucksrp.github.io/) · [Store](https://reality-sucks-rp-webstore.tebex.io/) · [Discord](https://discord.gg/e9V3rPHySx) · [YouTube](https://www.youtube.com/@RealitySucksRP) · [Free scripts](https://reality-sucks-rp-webstore.tebex.io/category/free-scripts) · [Airbags listing](https://reality-sucks-rp-webstore.tebex.io/package/7869015)
 
-This is an air-ride suspension resource, not crash-safety airbags. OneSync required. No RS LS Customs, external RS bridge, paid runtime API, or asset escrow. Framework/inventory and purchased-vehicle provider are required for item installation; see [INSTALL.md](INSTALL.md).
+This is an air-ride suspension system. OneSync and a supported ownership/inventory integration are required for item installation. See [installation and controls](INSTALL.md).
 
-**Controls:** UP raise / bounce, DOWN lower, J presets, `/airbagstyle street` or `/airbagstyle show`.
-
-Code and documentation: MIT, see [LICENSE](LICENSE). Audio: separate attribution and redistribution considerations in [audio/voices/README.txt](audio/voices/README.txt).
+[Package documentation](PACKAGE-README.md)
